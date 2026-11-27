@@ -795,21 +795,21 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             self.action_collect(marker);
             index = 1;
         }
-        let mut param = 0u16;
-        while let Some(&byte) = rest.get(index) {
+        while !self.params.is_full() {
+            let mut param = 0;
+            if let Some(&first @ b'0'..=b'9') = rest.get(index) {
+                param = u16::from(first - b'0');
+                index += 1;
+                while let Some(&next @ b'0'..=b'9') = rest.get(index) {
+                    param = param.saturating_mul(10).saturating_add(u16::from(next - b'0'));
+                    index += 1;
+                }
+            }
+            let Some(&byte) = rest.get(index) else { break };
             index += 1;
             match byte {
-                b'0'..=b'9' if !self.params.is_full() => {
-                    param = param.saturating_mul(10).saturating_add(u16::from(byte - b'0'));
-                },
-                b';' if !self.params.is_full() => {
-                    self.params.push(param);
-                    param = 0;
-                },
-                b':' if !self.params.is_full() => {
-                    self.params.extend(param);
-                    param = 0;
-                },
+                b';' => self.params.push(param),
+                b':' => self.params.extend(param),
                 0x40..=0x7E => {
                     self.param = param;
                     self.action_csi_dispatch(performer, byte);
@@ -1484,6 +1484,7 @@ mod tests {
             b"\x1b[m\x1b[10A\x1b[3E\x1b[2K\x1b[39m\x1b[10`a\x1b[100b\x1b[?1l\x1b[;;m\x1b[:5m",
             "é\x1b[31mé\x1b[3 q\x1b[?1;2$p\x1b[>?c\x1b[1\n2m\x1b[1\x1b[2m\x1b[1\x7f2m\x1b[99999999m".as_bytes(),
             b"\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;23;24;25;26;27;28;29;30;31;32;33m",
+            b"\x1b[0:10:100:1000;65534:65535:65536;000000099999m",
         ];
         for input in inputs {
             let mut expected = Dispatcher::default();
