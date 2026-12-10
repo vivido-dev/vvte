@@ -704,6 +704,15 @@ pub trait Handler {
     /// and 6 for the cursor position.
     fn device_status(&mut self, _kind: usize) {}
 
+    /// Report the terminal's name and version (XTVERSION).
+    fn terminal_version(&mut self) {}
+
+    /// Report the terminal's light or dark color scheme.
+    fn report_color_scheme(&mut self) {}
+
+    /// Respond to ENQ with the terminal's answerback message.
+    fn answerback(&mut self) {}
+
     /// Moves the cursor right `cols` columns (CUF, HPR).
     fn move_forward(&mut self, _cols: usize) {}
 
@@ -784,6 +793,15 @@ pub trait Handler {
     /// Clear screen.
     fn clear_screen(&mut self, _mode: ClearMode) {}
 
+    /// Erase unprotected cells in the selected portion of the display.
+    fn selective_clear_screen(&mut self, _mode: ClearMode) {}
+
+    /// Erase unprotected cells in the selected portion of the current line.
+    fn selective_clear_line(&mut self, _mode: LineClearMode) {}
+
+    /// Set protection from selective erase on subsequently printed cells.
+    fn set_character_protection(&mut self, _protected: bool) {}
+
     /// Clear tab stops.
     fn clear_tabs(&mut self, _mode: TabulationClearMode) {}
 
@@ -836,6 +854,13 @@ pub trait Handler {
     /// `bottom` is `None` when the sequence omits it or gives 0, meaning the last line.
     fn set_scrolling_region(&mut self, _top: usize, _bottom: Option<usize>) {}
 
+    /// Handle CSI s as DECSLRM or ANSI save cursor, depending on mode.
+    ///
+    /// Margin parameters are one-based. Zero for the right margin selects the last column.
+    fn set_horizontal_margins_or_save_cursor(&mut self, _left: u16, _right: u16) {
+        self.save_cursor_position();
+    }
+
     /// DECKPAM - Set keypad to applications mode (escape sequences instead of digits).
     fn set_keypad_application_mode(&mut self) {}
 
@@ -847,6 +872,9 @@ pub trait Handler {
     /// 'Invoke' one of G0 to G3 in the GL area. Also referred to as shift in,
     /// shift out and locking shift depending on the set being activated.
     fn set_active_charset(&mut self, _index: CharsetIndex) {}
+
+    /// Invoke a character set for the next graphic character only.
+    fn single_shift(&mut self, _index: CharsetIndex) {}
 
     /// Designates `charset` as the graphic character set `index` (G0 to G3).
     ///
@@ -885,6 +913,23 @@ pub trait Handler {
     /// `clipboard` is chosen as for [`Self::clipboard_store`]. The reply should end with
     /// `terminator`, which matches the query's terminator (BEL or `ESC \`).
     fn clipboard_load(&mut self, _clipboard: u8, _terminator: &str) {}
+
+    /// Store an OSC 52 payload in all requested selections.
+    ///
+    /// The default preserves the single-selection callback for existing handlers.
+    fn clipboard_store_selections(&mut self, selections: &[u8], base64: &[u8]) {
+        self.clipboard_store(selections.first().copied().unwrap_or(b'c'), base64);
+    }
+
+    /// Query the first available OSC 52 selection in the requested order.
+    ///
+    /// The default preserves the single-selection callback for existing handlers.
+    fn clipboard_load_selections(&mut self, selections: &[u8], terminator: &str) {
+        self.clipboard_load(selections.first().copied().unwrap_or(b'c'), terminator);
+    }
+
+    /// Handle an OSC 133 marker at its position in the terminal stream.
+    fn shell_integration(&mut self, _marker: &[u8], _arguments: &[&[u8]]) {}
 
     /// Run the decaln routine.
     fn decaln(&mut self) {}
@@ -1065,10 +1110,12 @@ impl PrivateMode {
         match mode {
             1 => Self::Named(NamedPrivateMode::CursorKeys),
             3 => Self::Named(NamedPrivateMode::ColumnMode),
+            5 => Self::Named(NamedPrivateMode::ReverseVideo),
             6 => Self::Named(NamedPrivateMode::Origin),
             7 => Self::Named(NamedPrivateMode::LineWrap),
             12 => Self::Named(NamedPrivateMode::BlinkingCursor),
             25 => Self::Named(NamedPrivateMode::ShowCursor),
+            69 => Self::Named(NamedPrivateMode::LeftRightMargin),
             1000 => Self::Named(NamedPrivateMode::ReportMouseClicks),
             1002 => Self::Named(NamedPrivateMode::ReportCellMouseMotion),
             1003 => Self::Named(NamedPrivateMode::ReportAllMouseMotion),
@@ -1080,6 +1127,7 @@ impl PrivateMode {
             1049 => Self::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor),
             2004 => Self::Named(NamedPrivateMode::BracketedPaste),
             2026 => Self::Named(NamedPrivateMode::SyncUpdate),
+            2031 => Self::Named(NamedPrivateMode::ColorSchemeReporting),
             _ => Self::Unknown(mode),
         }
     }
@@ -1117,6 +1165,8 @@ pub enum NamedPrivateMode {
     /// * resets DECLRMM to unavailable
     /// * clears data from the status line (if set to host-writable)
     ColumnMode = 3,
+    /// Exchange the default foreground and background (DECSCNM).
+    ReverseVideo = 5,
     /// Cursor positions are relative to the scrolling region (DECOM).
     Origin = 6,
     /// Text wraps to the next line at the right margin (DECAWM).
@@ -1125,6 +1175,8 @@ pub enum NamedPrivateMode {
     BlinkingCursor = 12,
     /// The cursor is visible (DECTCEM).
     ShowCursor = 25,
+    /// Enable the DECSLRM left and right margin command.
+    LeftRightMargin = 69,
     /// Report mouse button presses and releases.
     ReportMouseClicks = 1000,
     /// Also report mouse motion while a button is held.
@@ -1147,6 +1199,8 @@ pub enum NamedPrivateMode {
     BracketedPaste = 2004,
     /// Synchronized updates; the [`Processor`] handles this mode itself.
     SyncUpdate = 2026,
+    /// Notify applications about changes to the terminal's color scheme.
+    ColorSchemeReporting = 2031,
 }
 
 /// Mode for clearing line.
@@ -1484,12 +1538,14 @@ where
                     | b"110"
                     | b"111"
                     | b"112"
+                    | b"133"
             )
     }
 
     #[inline]
     fn execute(&mut self, byte: u8) {
         match byte {
+            C0::ENQ => self.handler.answerback(),
             C0::HT => self.handler.put_tab(1),
             C0::BS => self.handler.backspace(),
             C0::CR => self.handler.carriage_return(),
@@ -1498,6 +1554,8 @@ where
             C0::SUB => self.handler.substitute(),
             C0::SI => self.handler.set_active_charset(CharsetIndex::G0),
             C0::SO => self.handler.set_active_charset(CharsetIndex::G1),
+            0x8E => self.handler.single_shift(CharsetIndex::G2),
+            0x8F => self.handler.single_shift(CharsetIndex::G3),
             _ => debug!(
                 event = "vvte.execute.unhandled",
                 byte;
@@ -1720,12 +1778,13 @@ where
                     return unhandled(params);
                 }
 
-                let clipboard = params[1].first().unwrap_or(&b'c');
                 match params[2] {
-                    b"?" => self.handler.clipboard_load(*clipboard, terminator),
-                    base64 => self.handler.clipboard_store(*clipboard, base64),
+                    b"?" => self.handler.clipboard_load_selections(params[1], terminator),
+                    base64 => self.handler.clipboard_store_selections(params[1], base64),
                 }
             },
+
+            b"133" if params.len() >= 2 => self.handler.shell_integration(params[1], &params[2..]),
 
             // Reset color index.
             b"104" => {
@@ -1857,21 +1916,25 @@ where
                 }
             },
             ('I', []) => handler.move_forward_tabs(next_param_or(1)),
-            ('J', []) => {
+            ('J', [] | [b'?']) => {
                 let mode = match next_param_or(0) {
                     0 => ClearMode::Below,
                     1 => ClearMode::Above,
                     2 => ClearMode::All,
-                    3 => ClearMode::Saved,
+                    3 if intermediates.is_empty() => ClearMode::Saved,
                     _ => {
                         unhandled!();
                         return;
                     },
                 };
 
-                handler.clear_screen(mode);
+                if intermediates.is_empty() {
+                    handler.clear_screen(mode);
+                } else {
+                    handler.selective_clear_screen(mode);
+                }
             },
-            ('K', []) => {
+            ('K', [] | [b'?']) => {
                 let mode = match next_param_or(0) {
                     0 => LineClearMode::Right,
                     1 => LineClearMode::Left,
@@ -1882,7 +1945,11 @@ where
                     },
                 };
 
-                handler.clear_line(mode);
+                if intermediates.is_empty() {
+                    handler.clear_line(mode);
+                } else {
+                    handler.selective_clear_line(mode);
+                }
             },
             ('L', []) => handler.insert_blank_lines(next_param_or(1) as usize),
             ('l', []) => {
@@ -1912,6 +1979,9 @@ where
                 }
             },
             ('n', []) => handler.device_status(next_param_or(0) as usize),
+            ('n', [b'?']) if params.len() == 1 && next_param_or(0) == 996 => {
+                handler.report_color_scheme();
+            },
             ('P', []) => handler.delete_chars(next_param_or(1) as usize),
             ('p', [b'$']) => {
                 let mode = next_param_or(0);
@@ -1920,6 +1990,14 @@ where
             ('p', [b'?', b'$']) => {
                 let mode = next_param_or(0);
                 handler.report_private_mode(PrivateMode::new(mode));
+            },
+            ('q', [b'>']) if params.len() == 1 && next_param_or(0) == 0 => {
+                handler.terminal_version();
+            },
+            ('q', [b'"']) => match next_param_or(0) {
+                0 | 2 => handler.set_character_protection(false),
+                1 => handler.set_character_protection(true),
+                _ => unhandled!(),
             },
             ('q', [b' ']) => {
                 // DECSCUSR (CSI Ps SP q) -- Set Cursor Style.
@@ -1947,7 +2025,11 @@ where
                 handler.set_scrolling_region(top, bottom);
             },
             ('S', []) => handler.scroll_up(next_param_or(1) as usize),
-            ('s', []) => handler.save_cursor_position(),
+            ('s', []) => {
+                let left = next_param_or(0);
+                let right = next_param_or(0);
+                handler.set_horizontal_margins_or_save_cursor(left, right);
+            },
             ('T', []) => handler.scroll_down(next_param_or(1) as usize),
             ('t', []) => match next_param_or(1) as usize {
                 14 => handler.text_area_size_pixels(),
@@ -2031,6 +2113,8 @@ where
             },
             (b'H', []) => self.handler.set_horizontal_tabstop(),
             (b'M', []) => self.handler.reverse_index(),
+            (b'N', []) => self.handler.single_shift(CharsetIndex::G2),
+            (b'O', []) => self.handler.single_shift(CharsetIndex::G3),
             (b'Z', []) => self.handler.identify_terminal(None),
             (b'c', []) => self.handler.reset_state(),
             (b'0', intermediates) => {
@@ -2183,6 +2267,8 @@ fn parse_sgr_color<I: Iterator<Item = u16>>(params: &mut I) -> Option<Color> {
 /// C0 control characters dispatched by the processor (from ANSI X3.4-1977).
 #[expect(non_snake_case, reason = "named after the C0 control set it holds")]
 mod C0 {
+    /// Enquiry, requesting the terminal's answerback message.
+    pub const ENQ: u8 = 0x05;
     /// Bell, triggers the bell, buzzer, or beeper on the terminal.
     pub const BEL: u8 = 0x07;
     /// Backspace, can be used to define overstruck characters.
