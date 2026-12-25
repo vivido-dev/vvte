@@ -89,7 +89,7 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = 1024> {
     osc_discard: bool,
     /// End offset of each OSC parameter inside `osc_raw`.
     ///
-    /// Parameters are stored back to back without their `;` separators, so the
+    /// Parameters are stored back to back without the `;` that divides them, so the
     /// start of parameter `i` is the end of parameter `i - 1`, or `0` for the
     /// first one. Only the ends need to be tracked.
     osc_ends: [usize; MAX_OSC_PARAMS],
@@ -496,8 +496,14 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 if self.osc_num_params == 0 && !self.osc_discard {
                     self.osc_discard = !performer.osc_capture(&self.osc_raw);
                 }
-                if !self.osc_discard {
+                if self.osc_discard {
+                    return;
+                }
+                // The last parameter keeps the separators of everything past the limit.
+                if self.osc_num_params + 1 < MAX_OSC_PARAMS {
                     self.action_osc_put_param();
+                } else {
+                    self.action_osc_put(byte);
                 }
             },
             _ if !self.osc_discard => self.action_osc_put(byte),
@@ -674,12 +680,6 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     #[inline]
     fn action_osc_put_param(&mut self) {
         let param_idx = self.osc_num_params;
-
-        // Only process up to MAX_OSC_PARAMS.
-        if param_idx == MAX_OSC_PARAMS {
-            return;
-        }
-
         self.osc_ends[param_idx] = self.osc_raw.len();
         self.osc_num_params = param_idx + 1;
     }
@@ -1173,7 +1173,8 @@ pub trait Perform {
     /// Dispatch an operating system command.
     ///
     /// `params` are the command's `;`-separated parameters; the first is the command number.
-    /// Only the first sixteen parameters are reported; any after them are dropped.
+    /// At most sixteen parameters are reported; the last holds the rest of a longer command with
+    /// its separators.
     /// `bell_terminated` is `true` when BEL ended the command and `false` for `ESC \`.
     ///
     /// A command is dispatched only if its body, without separators, is at most 8 MiB. A longer
@@ -1547,9 +1548,30 @@ mod tests {
         match &dispatcher.dispatched[0] {
             Sequence::Osc(params, _) => {
                 assert_eq!(params.len(), MAX_OSC_PARAMS);
+                let (last, params) = params.split_last().unwrap();
                 assert!(params.iter().all(Vec::is_empty));
+                let separators = params::MAX_PARAMS + 1 - (MAX_OSC_PARAMS - 1);
+                assert_eq!(*last, vec![b';'; separators]);
             },
             _ => panic!("expected osc sequence"),
+        }
+    }
+
+    #[test]
+    fn last_osc_param_keeps_the_rest_at_every_split() {
+        let fields: Vec<_> = (0..40).map(|i| format!("field{i}")).collect();
+        let input = format!("\x1b]{}\x07", fields.join(";")).into_bytes();
+        for split in 0..=input.len() {
+            let mut dispatcher = Dispatcher::default();
+            let mut parser: Parser = Parser::default();
+            parser.advance(&mut dispatcher, &input[..split]);
+            parser.advance(&mut dispatcher, &input[split..]);
+
+            let [Sequence::Osc(params, true)] = dispatcher.dispatched.as_slice() else {
+                panic!("expected one osc sequence");
+            };
+            assert_eq!(params.len(), MAX_OSC_PARAMS);
+            assert_eq!(params.join(&b';'), fields.join(";").into_bytes(), "split at {split}");
         }
     }
 

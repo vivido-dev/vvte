@@ -193,6 +193,63 @@ impl Add<Rgb> for Rgb {
     }
 }
 
+/// One field of an OSC 21 color control command.
+///
+/// See Kitty's [color control protocol].
+///
+/// [color control protocol]: https://sw.kovidgoyal.net/kitty/color-stack/#setting-and-querying-colors
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorControlField<'a> {
+    /// The color's name as received; untrusted bytes.
+    pub name: &'a [u8],
+    /// Palette index or [`NamedColor`] the name stands for, or `None` if it is not known.
+    pub index: Option<usize>,
+    /// What to do with the color.
+    pub action: ColorControlAction,
+}
+
+/// What an OSC 21 field asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorControlAction {
+    /// Report the color.
+    Query,
+    /// Use this color.
+    Set(Rgb),
+    /// Derive the color from the content it is drawn with.
+    Dynamic,
+    /// Return to the configured color.
+    Reset,
+}
+
+impl<'a> ColorControlField<'a> {
+    fn parse(field: &'a [u8]) -> Option<Self> {
+        let mut parts = field.splitn(2, |&byte| byte == b'=');
+        let name = parts.next().filter(|name| !name.is_empty())?;
+        let index = match name {
+            b"foreground" => Some(NamedColor::Foreground as usize),
+            b"background" => Some(NamedColor::Background as usize),
+            b"cursor" => Some(NamedColor::Cursor as usize),
+            number => parse_number(number).map(usize::from),
+        };
+        let action = match parts.next() {
+            None => ColorControlAction::Reset,
+            Some(b"") => ColorControlAction::Dynamic,
+            Some(b"?") => ColorControlAction::Query,
+            Some(color) => {
+                // An `@alpha` suffix is valid, but terminal colors here are opaque.
+                let color = color.split(|&byte| byte == b'@').next()?;
+                match xparse_color(color) {
+                    Some(color) => ColorControlAction::Set(color),
+                    // The name still has to be reported if it is not known.
+                    None if index.is_none() => ColorControlAction::Query,
+                    None => return None,
+                }
+            },
+        };
+        Some(Self { name, index, action })
+    }
+}
+
 /// Parse colors in `XParseColor` format.
 fn xparse_color(color: &[u8]) -> Option<Rgb> {
     if let Some(color) = color.strip_prefix(b"#") {
@@ -745,8 +802,13 @@ pub trait Handler {
     /// Substitute char under cursor.
     fn substitute(&mut self) {}
 
-    /// Newline.
-    fn newline(&mut self) {}
+    /// Runs an LF, VT, or FF control.
+    ///
+    /// Handlers that keep line feed/new line mode ([`NamedMode::LineFeedNewLine`]) also return
+    /// the cursor to the first column while it is set. The default is a plain line feed.
+    fn newline(&mut self) {
+        self.linefeed();
+    }
 
     /// Set current position as a tabstop.
     fn set_horizontal_tabstop(&mut self) {}
@@ -930,6 +992,11 @@ pub trait Handler {
 
     /// Handle an OSC 133 marker at its position in the terminal stream.
     fn shell_integration(&mut self, _marker: &[u8], _arguments: &[&[u8]]) {}
+
+    /// Set, reset, or query the colors named by an OSC 21 command.
+    ///
+    /// The fields are in the order received. A field with a malformed color is left out.
+    fn color_control(&mut self, _fields: &[ColorControlField<'_>], _terminator: &str) {}
 
     /// Run the decaln routine.
     fn decaln(&mut self) {}
@@ -1128,6 +1195,7 @@ impl PrivateMode {
             2004 => Self::Named(NamedPrivateMode::BracketedPaste),
             2026 => Self::Named(NamedPrivateMode::SyncUpdate),
             2031 => Self::Named(NamedPrivateMode::ColorSchemeReporting),
+            2048 => Self::Named(NamedPrivateMode::InBandResize),
             _ => Self::Unknown(mode),
         }
     }
@@ -1201,6 +1269,8 @@ pub enum NamedPrivateMode {
     SyncUpdate = 2026,
     /// Notify applications about changes to the terminal's color scheme.
     ColorSchemeReporting = 2031,
+    /// Report text area size changes in the input stream.
+    InBandResize = 2048,
 }
 
 /// Mode for clearing line.
@@ -1408,8 +1478,6 @@ pub enum Attr {
     Hidden,
     /// Strikeout text.
     Strike,
-    /// Cancel bold.
-    CancelBold,
     /// Cancel bold and dim.
     CancelBoldDim,
     /// Cancel italic.
@@ -1531,6 +1599,7 @@ where
                     | b"10"
                     | b"11"
                     | b"12"
+                    | b"21"
                     | b"22"
                     | b"50"
                     | b"52"
@@ -1549,13 +1618,20 @@ where
             C0::HT => self.handler.put_tab(1),
             C0::BS => self.handler.backspace(),
             C0::CR => self.handler.carriage_return(),
-            C0::LF | C0::VT | C0::FF => self.handler.linefeed(),
+            C0::LF | C0::VT | C0::FF => self.handler.newline(),
             C0::BEL => self.handler.bell(),
             C0::SUB => self.handler.substitute(),
             C0::SI => self.handler.set_active_charset(CharsetIndex::G0),
             C0::SO => self.handler.set_active_charset(CharsetIndex::G1),
-            0x8E => self.handler.single_shift(CharsetIndex::G2),
-            0x8F => self.handler.single_shift(CharsetIndex::G3),
+            C1::IND => self.handler.linefeed(),
+            C1::NEL => {
+                self.handler.linefeed();
+                self.handler.carriage_return();
+            },
+            C1::HTS => self.handler.set_horizontal_tabstop(),
+            C1::RI => self.handler.reverse_index(),
+            C1::SS2 => self.handler.single_shift(CharsetIndex::G2),
+            C1::SS3 => self.handler.single_shift(CharsetIndex::G3),
             _ => debug!(
                 event = "vvte.execute.unhandled",
                 byte;
@@ -1739,6 +1815,17 @@ where
                     return;
                 }
                 unhandled(params);
+            },
+
+            // Set, reset, or query colors by name.
+            b"21" if params.len() >= 2 => {
+                // The last parameter holds every field past the parser's parameter limit.
+                let fields: Vec<_> = params[1..]
+                    .iter()
+                    .flat_map(|param| param.split(|&byte| byte == b';'))
+                    .filter_map(ColorControlField::parse)
+                    .collect();
+                self.handler.color_control(&fields, terminator);
             },
 
             // Set mouse cursor shape.
@@ -2035,8 +2122,9 @@ where
                 14 => handler.text_area_size_pixels(),
                 16 => handler.text_area_cell_size_pixels(),
                 18 => handler.text_area_size_chars(),
-                22 => handler.push_title(),
-                23 => handler.pop_title(),
+                // Selector 1 names only the icon title, which has no stack.
+                22 if next_param_or(0) != 1 => handler.push_title(),
+                23 if next_param_or(0) != 1 => handler.pop_title(),
                 _ => unhandled!(),
             },
             ('u', [b'?']) => handler.report_keyboard_mode(),
@@ -2156,7 +2244,7 @@ fn attrs_from_sgr_parameters<H: Handler>(handler: &mut H, params: &mut ParamsIte
             [7] => Some(Attr::Reverse),
             [8] => Some(Attr::Hidden),
             [9] => Some(Attr::Strike),
-            [21] => Some(Attr::CancelBold),
+            [21] => Some(Attr::DoubleUnderline),
             [22] => Some(Attr::CancelBoldDim),
             [23] => Some(Attr::CancelItalic),
             [24] => Some(Attr::CancelUnderline),
@@ -2291,6 +2379,23 @@ mod C0 {
     pub const SUB: u8 = 0x1A;
 }
 
+/// C1 control characters.
+#[expect(non_snake_case, reason = "named after the C1 control set it holds")]
+mod C1 {
+    /// Index, moving down one line.
+    pub const IND: u8 = 0x84;
+    /// Next line, moving to the start of the line below.
+    pub const NEL: u8 = 0x85;
+    /// Horizontal tab set.
+    pub const HTS: u8 = 0x88;
+    /// Reverse index, moving up one line.
+    pub const RI: u8 = 0x8D;
+    /// Single shift two, using G2 for one character.
+    pub const SS2: u8 = 0x8E;
+    /// Single shift three, using G3 for one character.
+    pub const SS3: u8 = 0x8F;
+}
+
 // Tests for parsing escape sequences.
 //
 // Byte sequences used in these tests are recording of pty stdout.
@@ -2338,6 +2443,131 @@ mod tests {
         Processor::<StdSyncHandler>::new().advance(&mut handler, b"a\x1b[3b");
         handler.repeat_char('b', 0);
         assert_eq!(handler.0, ['a'; 4]);
+    }
+
+    /// Records the calls that line controls, title commands, and OSC 21 make.
+    #[derive(Default)]
+    struct CallRecorder(Vec<String>);
+
+    impl Handler for CallRecorder {
+        fn linefeed(&mut self) {
+            self.0.push("lf".into());
+        }
+        fn newline(&mut self) {
+            self.0.push("nl".into());
+        }
+        fn carriage_return(&mut self) {
+            self.0.push("cr".into());
+        }
+        fn set_horizontal_tabstop(&mut self) {
+            self.0.push("hts".into());
+        }
+        fn reverse_index(&mut self) {
+            self.0.push("ri".into());
+        }
+        fn push_title(&mut self) {
+            self.0.push("push".into());
+        }
+        fn pop_title(&mut self) {
+            self.0.push("pop".into());
+        }
+        fn color_control(&mut self, fields: &[ColorControlField<'_>], terminator: &str) {
+            for field in fields {
+                self.0.push(format!("{} {:?}", field.name.escape_ascii(), field));
+            }
+            self.0.push(format!("{terminator:?}"));
+        }
+    }
+
+    /// The calls `input` makes, checked to be the same wherever the input is split.
+    fn calls_at_every_split(input: &[u8]) -> Vec<String> {
+        let run = |chunks: [&[u8]; 2]| {
+            let mut handler = CallRecorder::default();
+            let mut parser = Processor::<TestSyncHandler>::new();
+            for chunk in chunks {
+                parser.advance(&mut handler, chunk);
+            }
+            handler.0
+        };
+        let whole = run([input, b""]);
+        for split in 0..input.len() {
+            assert_eq!(run([&input[..split], &input[split..]]), whole, "split at {split}");
+        }
+        whole
+    }
+
+    #[test]
+    fn c1_controls_match_their_escape_forms() {
+        let raw = calls_at_every_split(b"\x84\x85\x88\x8d");
+        assert_eq!(raw, ["lf", "lf", "cr", "hts", "ri"]);
+        assert_eq!(calls_at_every_split("\u{84}\u{85}\u{88}\u{8d}".as_bytes()), raw);
+        assert_eq!(calls_at_every_split(b"\x1bD\x1bE\x1bH\x1bM"), raw);
+    }
+
+    #[test]
+    fn line_controls_run_newline_and_index_does_not() {
+        assert_eq!(calls_at_every_split(b"\n\x0b\x0c\x1bD"), ["nl", "nl", "nl", "lf"]);
+    }
+
+    #[test]
+    fn default_newline_is_a_line_feed() {
+        #[derive(Default)]
+        struct Recorder(usize);
+        impl Handler for Recorder {
+            fn linefeed(&mut self) {
+                self.0 += 1;
+            }
+        }
+        let mut handler = Recorder::default();
+        Processor::<TestSyncHandler>::new().advance(&mut handler, b"\n");
+        assert_eq!(handler.0, 1);
+    }
+
+    #[test]
+    fn icon_only_title_stack_commands_are_ignored() {
+        let input = b"\x1b[22t\x1b[22;0t\x1b[22;1t\x1b[22;2t\x1b[23;1t\x1b[23;2t\x1b[23;0t";
+        assert_eq!(calls_at_every_split(input), ["push", "push", "push", "pop", "pop"]);
+    }
+
+    #[test]
+    fn sgr_21_is_double_underline() {
+        let mut handler = MockHandler::default();
+        Processor::<TestSyncHandler>::new().advance(&mut handler, b"\x1b[21m");
+        assert_eq!(handler.attr, Some(Attr::DoubleUnderline));
+    }
+
+    #[test]
+    fn color_control_parses_every_field_form() {
+        let parse = ColorControlField::parse;
+        let field = |name, index, action| Some(ColorControlField { name, index, action });
+        let red = ColorControlAction::Set(Rgb { r: 255, g: 0, b: 0 });
+        let foreground = Some(NamedColor::Foreground as usize);
+        let cursor = Some(NamedColor::Cursor as usize);
+
+        assert_eq!(
+            parse(b"foreground=?"),
+            field(b"foreground", foreground, ColorControlAction::Query)
+        );
+        assert_eq!(parse(b"cursor="), field(b"cursor", cursor, ColorControlAction::Dynamic));
+        assert_eq!(parse(b"cursor"), field(b"cursor", cursor, ColorControlAction::Reset));
+        assert_eq!(parse(b"255=#ff0000"), field(b"255", Some(255), red));
+        assert_eq!(parse(b"1=rgb:ff/00/00@0.5"), field(b"1", Some(1), red));
+        assert_eq!(parse(b"256=?"), field(b"256", None, ColorControlAction::Query));
+        assert_eq!(parse(b"other=nonsense"), field(b"other", None, ColorControlAction::Query));
+        assert_eq!(parse(b"foreground=nonsense"), None);
+        assert_eq!(parse(b"=?"), None);
+        assert_eq!(parse(b""), None);
+    }
+
+    #[test]
+    fn color_control_carries_the_whole_palette() {
+        let fields: Vec<_> = (0..256).map(|index| format!("{index}=?")).collect();
+        let calls = calls_at_every_split(format!("\x1b]21;{}\x07", fields.join(";")).as_bytes());
+        assert_eq!(calls.len(), 257);
+        for (index, call) in calls[..256].iter().enumerate() {
+            assert!(call.starts_with(&format!("{index} ")), "{call}");
+        }
+        assert_eq!(calls[256], format!("{:?}", "\x07"));
     }
 
     #[derive(Default)]
